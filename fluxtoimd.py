@@ -16,6 +16,7 @@
 #    <http://www.gnu.org/licenses/>.
 
 import argparse
+import itertools
 import regex as re
 from collections import OrderedDict
 
@@ -31,6 +32,7 @@ from imagedisk import ImageDisk
 tracks = []
 log_full_raw_dump = False
 log_full_dump = False
+soft_decision_transitions = 8
 debug_dump = False
 
 
@@ -77,6 +79,11 @@ def prep_track(modulation,
     for b in adpll:
         bits += '01'[b]
 
+    # How far off the center of its half-bit cell each flux transition was,
+    # by its position in bits. The first transition has none
+    transitions = [i for i in range(len(bits)) if bits[i] == '1']
+    residuals = dict(zip(transitions[1:], adpll.residuals))
+
     if log_full_raw_dump:
         print(len(bits))
         print(bits)
@@ -86,7 +93,7 @@ def prep_track(modulation,
             print(i)
             hex_dump(modulation.decode(bits[i:]))
 
-    return bits
+    return bits, residuals
 
 
 def dump_track(modulation,
@@ -96,11 +103,11 @@ def dump_track(modulation,
                require_index_mark = False,
                verbose = False):
 
-    bits = prep_track(modulation, image, track, side)
+    bits, residuals = prep_track(modulation, image, track, side)
 
     if 'ZilogMCZ' in str(modulation):
         return dump_track_hard_zilog(modulation, bits, track, verbose)
-    return dump_track_soft(modulation, bits, track, side, require_index_mark, verbose)
+    return dump_track_soft(modulation, bits, track, side, require_index_mark, verbose, residuals)
 
 
 def dump_track_hard_zilog(modulation, bits, track, verbose = False):
@@ -151,12 +158,51 @@ def dump_track_hard_zilog(modulation, bits, track, verbose = False):
     return sectors
 
 
+def decode_data_field(modulation, current_crc, bits):
+    if 'DECRX02' in str(modulation):
+        data_field = modulation.decode_data_field(bits)
+    else:
+        data_field = modulation.decode(bits)
+    current_crc.reset()
+    if (modulation.crc_includes_address_mark):
+        current_crc.comp(data_field)
+    else:
+        current_crc.comp(data_field[modulation.address_mark_length:])
+    return data_field, current_crc.get() == 0
+
+
+# The flux transitions that were furthest from the center of their half-bit
+# cell are the ones most likely to have been put in the wrong cell. Try a
+# data field again with one or two of those moved to the neighboring cell
+# they were closest to, until the CRC is good.
+def soft_decision_retry(modulation, current_crc, bits, data_pos, data_end, residuals):
+    first = data_pos + len(modulation.data_address_mark)
+    doubtful = [i for i in range(first, data_end - 1) if i in residuals]
+    doubtful.sort(key = lambda i: -abs(residuals[i]))
+    doubtful = doubtful[:soft_decision_transitions]
+    for count in (1, 2):
+        for moved in itertools.combinations(doubtful, count):
+            field = list(bits[data_pos:data_end])
+            for i in moved:
+                if residuals[i] > 0:
+                    j = i + 1
+                else:
+                    j = i - 1
+                field[i - data_pos] = '0'
+                field[j - data_pos] = '1'
+            data_field, good = decode_data_field(modulation, current_crc, ''.join(field))
+            if good:
+                return data_field, count
+    return None, 0
+
+
 def dump_track_soft(modulation,
                     bits,
                     track,
                     side,  # 0 or 1
                     require_index_mark = False,
-                    verbose = False):
+                    verbose = False,
+                    residuals = None):
 
     if track == 0 and side == 0:
         current_crc = crc_00
@@ -164,6 +210,7 @@ def dump_track_soft(modulation,
         current_crc = crc
 
     sectors = OrderedDict()
+    failed_reads = { }
 
     if require_index_mark and index_address_mark in modulation:
         index_address_mark_locs = [m.start() for m in re.finditer(modulation.index_address_mark, bits)]
@@ -271,23 +318,40 @@ def dump_track_soft(modulation,
             # bytes even though the ID field says 128. Needs the bit following
             # the CRC as well to decode
             bc = modulation.default_bytes_per_sector
-            data_field = modulation.decode_data_field(bits[data_pos: data_pos + len(modulation.data_address_mark) + (bc + 2) * modulation.data_byte_length + 2])
+            data_end = data_pos + len(modulation.data_address_mark) + (bc + 2) * modulation.data_byte_length + 2
         else:
-            data_field = modulation.decode(bits[data_pos: data_pos + len(modulation.data_address_mark) + (bc + 2) * modulation.byte_length])
-        current_crc.reset()
-        if (modulation.crc_includes_address_mark):
-            current_crc.comp(data_field)
-        else:
-            current_crc.comp(data_field[modulation.address_mark_length:])
-        if current_crc.get() == 0:
+            data_end = data_pos + len(modulation.data_address_mark) + (bc + 2) * modulation.byte_length
+        data_field, good = decode_data_field(modulation, current_crc, bits[data_pos:data_end])
+        if good:
             sectors[id_sector] = (deleted, data_field[modulation.address_mark_length:bc+modulation.address_mark_length], False)
         else:
             print("*** bad data field CRC track %d side %d sector %d" % (track, side, id_sector))
             if verbose:
                 hex_dump(data_field)
+            failed_reads.setdefault(id_sector, []).append((deleted, data_pos, data_end, bc))
             # Only update sector if bad to prevent overwriting good with bad
             if sectors[id_sector][2]:
                 sectors[id_sector] = (deleted, data_field[modulation.address_mark_length:bc+modulation.address_mark_length], True)
+
+    # Sectors that had no good read get another try at each of their reads,
+    # with the most doubtful flux transitions moved. A result is only used if
+    # no other read of the sector gives a different one
+    if residuals is not None:
+        for id_sector in failed_reads:
+            if not sectors[id_sector][2]:
+                continue
+            corrected = []
+            for (deleted, data_pos, data_end, bc) in failed_reads[id_sector]:
+                data_field, moved = soft_decision_retry(modulation, current_crc, bits, data_pos, data_end, residuals)
+                if data_field is not None:
+                    corrected.append((deleted, data_field[modulation.address_mark_length:bc+modulation.address_mark_length]))
+            if len(corrected) == 0:
+                continue
+            if corrected.count(corrected[0]) != len(corrected):
+                print("*** corrections disagree for track %d side %d sector %d, left as bad" % (track, side, id_sector))
+                continue
+            print("*** corrected data field track %d side %d sector %d, by moving flux transitions in %d of %d reads" % (track, side, id_sector, len(corrected), len(failed_reads[id_sector])))
+            sectors[id_sector] = (corrected[0][0], corrected[0][1], False)
 
     return sectors
 
