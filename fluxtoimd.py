@@ -23,6 +23,7 @@ from scp import SCP      # SuperCardPro image format
 from dfi import DFI      # DiscFerret image format
 from kfsf import KFSF    # KryoFlux stream format
 from adpll import ADPLL
+import peakshift
 from crc import CRC
 from modulation import *
 from imagedisk import ImageDisk
@@ -31,7 +32,6 @@ from imagedisk import ImageDisk
 tracks = []
 log_full_raw_dump = False
 log_full_dump = False
-peak_shift_retries = [0.05, 0.10, 0.15, 0.20, 0.25, 0.30]
 debug_dump = False
 
 
@@ -54,19 +54,6 @@ def hex_dump(b, prefix = ''):
         print()
 
 
-# Flux transitions close to each other read back further apart than they
-# were written, at the expense of the longer intervals next to them. This
-# moves each transition back toward its nearest neighbor, by a fraction of
-# the difference between the intervals on either side of it.
-def peak_shift_compensation(di, fraction):
-    d = list(di)
-    for i in range(len(d)):
-        if 0 < i < len(d) - 1:
-            yield d[i] + fraction * (2 * d[i] - d[i-1] - d[i+1])
-        else:
-            yield d[i]
-
-
 def prep_track(modulation,
                image,
                track,
@@ -82,7 +69,7 @@ def prep_track(modulation,
     di = block.get_delta_iter()
 
     if peak_shift != 0.0:
-        di = peak_shift_compensation(di, peak_shift)
+        di = peakshift.compensate(di, peak_shift)
 
     adpll = ADPLL(di,
                   osc_period = current_hbc,
@@ -129,18 +116,20 @@ def dump_track(modulation,
     # CRC. Sectors that were already good are left as they were read.
     if track == 0 and side == 0:
         expected = sectors_per_track_00
+        cell = hbc_00
     else:
         expected = sectors_per_track
-    for peak_shift in peak_shift_retries:
-        good = len([s for s in sectors if not sectors[s][2]])
-        if good >= expected:
-            break
-        print('retrying track %d side %d with peak shift compensation %g' % (track, side, peak_shift))
-        bits = prep_track(modulation, image, track, side, peak_shift)
-        retry = dump_track_soft(modulation, bits, track, side, require_index_mark, verbose)
-        for s in retry:
-            if s not in sectors or (sectors[s][2] and not retry[s][2]):
-                sectors[s] = retry[s]
+        cell = hbc
+    good = len([s for s in sectors if not sectors[s][2]])
+    if good < expected:
+        peak_shift = peakshift.estimate(image.blocks[(track, side, 1)].get_delta_iter(), cell)
+        if peak_shift != 0.0:
+            print('retrying track %d side %d with peak shift compensation %.3f' % (track, side, peak_shift))
+            bits = prep_track(modulation, image, track, side, peak_shift)
+            retry = dump_track_soft(modulation, bits, track, side, require_index_mark, verbose)
+            for s in retry:
+                if s not in sectors or (sectors[s][2] and not retry[s][2]):
+                    sectors[s] = retry[s]
 
     return sectors
 
